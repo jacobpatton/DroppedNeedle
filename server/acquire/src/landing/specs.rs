@@ -2690,6 +2690,25 @@ mod tests {
     }
 
     #[test]
+    fn multidisc_manual_assignment_can_place_one_file_but_not_a_partial_batch() {
+        use crate::drop_import::album_pairing;
+
+        let (target, mut landing, release) = multidisc_fixture();
+        landing.audio.truncate(2);
+        let (_, batch) = close_album_verdict(&target, &landing, release.clone(), None);
+        assert!(album_pairing(&batch, 2, true, true).is_none());
+
+        landing.audio.truncate(1);
+        let (_, single) = close_album_verdict(&target, &landing, release, None);
+        assert!(album_pairing(&single, 1, false, true).is_none());
+        for extras in [true, false] {
+            let (_, plan, pairing) = album_pairing(&single, 1, true, extras).unwrap();
+            assert!(!plan.complete);
+            assert_eq!(pairing.import, [(0, 0)]);
+        }
+    }
+
+    #[test]
     fn multidisc_one_file_cannot_satisfy_a_larger_request() {
         let (mut target, mut landing, release) = multidisc_fixture();
         landing.audio.truncate(1);

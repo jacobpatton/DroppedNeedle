@@ -2019,8 +2019,12 @@ pub(crate) fn album_pairing(
         ..Target::default()
     };
     let file_plan = plan(summary, &target, files);
+    // Assigning one file to an album doesn't request the whole release.
+    // Position conflicts already failed identification before pairing.
+    let single_assignment = manual && files == 1;
     if crate::landing::matching::multidisc(release)
-        && (!file_plan.complete || !file_plan.extra.is_empty() || !file_plan.held.is_empty())
+        && (!file_plan.extra.is_empty()
+            || (!single_assignment && (!file_plan.complete || !file_plan.held.is_empty())))
     {
         return None;
     }
