@@ -1652,9 +1652,14 @@ pub fn choose(
             single_from_parent: None,
         };
     }
-    // Song requests can take a recording from another edition, where its
-    // position need not match the requested edition.
-    let scored: Vec<_> = if target.is_track {
+    // A song from another pressing has that pressing's numbering. Let the
+    // identity gates decide it; ordinary song requests still need valid positions.
+    let other_edition = target.is_track
+        && target.release_mbid.is_some()
+        && matches!((files, releases.as_slice()), ([file], [pin])
+            if usable_mbid(file.tag.musicbrainz_release_id.as_deref(), &mut 0)
+                .is_some_and(|id| !pin.answers_to(&id)));
+    let scored: Vec<_> = if other_edition {
         releases
             .iter()
             .map(|release| Ok(match_release(local, release, aliases)))
