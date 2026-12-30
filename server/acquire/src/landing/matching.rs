@@ -1646,18 +1646,12 @@ pub fn choose(
             || tagged.as_deref().is_some_and(|id| release.answers_to(id));
         result.as_ref().err().copied().filter(|_| selected)
     });
-    let eligible: Vec<usize> = (0..releases.len())
-        .filter(|index| {
-            selected_error.is_none()
-                && scored[*index]
-                    .as_ref()
-                    .is_ok_and(|score| score.conflicts.is_empty())
-        })
-        .collect();
-    let score = |index: usize| scored[index].as_ref().expect("eligible release");
-    let Some(best) = eligible
+    let eligible = |score: &ReleaseMatch| score.conflicts.is_empty();
+    let Some(best) = scored
         .iter()
-        .map(|index| score(*index).library_distance())
+        .filter_map(|result| result.as_ref().ok())
+        .filter(|score| selected_error.is_none() && eligible(score))
+        .map(ReleaseMatch::library_distance)
         .min_by(f64::total_cmp)
     else {
         return MatchSummary {
@@ -1675,8 +1669,8 @@ pub fn choose(
             single_from_parent: None,
         };
     };
-    let rank = |index: usize| {
-        let release = &releases[index];
+    let rank = |candidate: &FoundRelease| {
+        let release = &candidate.release;
         let pinned = target
             .release_mbid
             .as_deref()
@@ -1685,25 +1679,29 @@ pub fn choose(
         if target.edition_mode == EditionMode::AnyOfGroup {
             // The tags' release first, then an edition the files make up
             // whole, then the preferred one.
-            let complete = score(index).missing.is_empty();
+            let complete = candidate.scored.missing.is_empty();
             (!named, !complete, !pinned)
         } else {
             (!pinned, !named, false)
         }
     };
-    let Some(chosen) = eligible
-        .iter()
-        .copied()
-        .filter(|index| score(*index).library_distance() <= best + EDITION_COHORT)
+    let Some(chosen) = releases
+        .into_iter()
+        .zip(scored)
+        .filter_map(|(release, result)| {
+            let scored = result.ok()?;
+            (eligible(&scored) && scored.library_distance() <= best + EDITION_COHORT)
+                .then_some(FoundRelease { release, scored })
+        })
         .min_by(|a, b| {
-            rank(*a)
-                .cmp(&rank(*b))
+            rank(a)
+                .cmp(&rank(b))
                 .then_with(|| {
-                    score(*a)
+                    a.scored
                         .album_distance()
-                        .total_cmp(&score(*b).album_distance())
+                        .total_cmp(&b.scored.album_distance())
                 })
-                .then_with(|| releases[*a].id.cmp(&releases[*b].id))
+                .then_with(|| a.release.id.cmp(&b.release.id))
         })
     else {
         return MatchSummary {
@@ -1719,14 +1717,9 @@ pub fn choose(
             single_from_parent: None,
         };
     };
-    let mut releases = releases;
-    let mut scored = scored;
     MatchSummary {
         state: MatchState::Matched,
-        found: Some(FoundRelease {
-            release: releases.swap_remove(chosen),
-            scored: scored.swap_remove(chosen).expect("eligible release"),
-        }),
+        found: Some(chosen),
         considered,
         owned: OwnedTracks::default(),
         album_copies: HashMap::new(),
