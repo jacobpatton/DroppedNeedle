@@ -753,23 +753,46 @@ pub(in crate::landing) fn file_name_parts(file: &LandedFile) -> (Option<u32>, Op
 /// them ("101 Title" is disc 1, track 1); a leading zero disc means none.
 fn number_and_title(stem: &str) -> (Option<u32>, Option<u32>, String) {
     let trimmed = stem.trim_start();
-    let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() || digits.len() > 3 {
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 3 {
         return (None, None, stem.trim().to_owned());
     }
-    let rest = trimmed[digits.len()..]
+    let (head, tail) = trimmed.split_at(digits);
+    if digits <= 2 {
+        if let Some(after) = tail.strip_prefix(['.', '-', '_', ')']) {
+            let count = after.chars().take_while(char::is_ascii_digit).count();
+            if (1..=3).contains(&count)
+                && after[count..].chars().next().is_none_or(|ch| {
+                    ch.is_whitespace() || matches!(ch, '.' | '-' | '_' | ')')
+                })
+                && let (Ok(disc), Ok(track)) =
+                    (head.parse::<u32>(), after[..count].parse::<u32>())
+                && disc > 0
+                && track > 0
+            {
+                let title = after[count..]
+                    .trim_start_matches(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, '.' | '-' | '_' | ')')
+                    })
+                    .trim()
+                    .to_owned();
+                return (Some(disc), Some(track), title);
+            }
+        }
+    }
+    let rest = tail
         .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '-' | '_' | ')'))
         .trim()
         .to_owned();
-    if digits.len() == 3 {
-        let disc = digits[..1].parse().ok().filter(|disc| *disc > 0);
-        let track = digits[1..].parse().ok().filter(|track| *track > 0);
+    if digits == 3 {
+        let disc = head[..1].parse().ok().filter(|disc| *disc > 0);
+        let track = head[1..].parse().ok().filter(|track| *track > 0);
         // "100" names no track 0: read it as one plain number.
         if track.is_some() {
             return (disc, track, rest);
         }
     }
-    (None, digits.parse().ok(), rest)
+    (None, head.parse().ok(), rest)
 }
 
 /// A disc number from the containing folder ("CD2", "Disc 3").
@@ -832,7 +855,7 @@ pub(crate) fn is_various(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::position_in_name;
+    use super::{number_and_title, position_in_name};
 
     #[test]
     fn positions_come_from_names_and_disc_folders() {
@@ -844,5 +867,21 @@ mod tests {
         assert_eq!(position_in_name("Album/cover.jpg"), None);
         assert_eq!(position_in_name("Album/101 Title.flac"), Some((1, 1)));
         assert_eq!(position_in_name("Album/214 - Title.flac"), Some((2, 14)));
+        assert_eq!(position_in_name("Album/2-01 Mullholland.flac"), Some((2, 1)));
+        assert_eq!(position_in_name("Album/02-03 Title.flac"), Some((2, 3)));
+        assert_eq!(position_in_name("Album/2_01 Title.flac"), Some((2, 1)));
+        assert_eq!(position_in_name("Album/01 - 99 Luftballons.flac"), Some((1, 1)));
+        assert_eq!(position_in_name("Album/01 - 99balloons.flac"), Some((1, 1)));
+        assert_eq!(
+            number_and_title("02-03. Title"),
+            (Some(2), Some(3), "Title".to_owned())
+        );
+        // Candidate filtering calls this same function for missing positions.
+        assert!(
+            ["Album/2-01 Mullholland.flac", "Album/1-01 Other.flac"]
+                .iter()
+                .filter(|name| position_in_name(name) == Some((2, 1)))
+                .eq(["Album/2-01 Mullholland.flac"].iter())
+        );
     }
 }
