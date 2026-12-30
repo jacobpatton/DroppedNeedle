@@ -53,6 +53,13 @@ class ImageGates(unittest.TestCase):
                 self.gate('test', 'Require the multidisc regression', {'regression.log': log},
                           RUNNER_TEMP='.', expected=passed)
 
+    def test_all_linux_regressions_must_run(self):
+        for passed, ignored in [(5, 0), (4, 1), (4, 0), (0, 0)]:
+            with self.subTest(passed=passed, ignored=ignored):
+                log = f'test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 97 filtered out'
+                self.gate('test', 'Require all five integration regressions', {'acquire.log': log},
+                          RUNNER_TEMP='.', expected=passed == 5)
+
     def test_only_missing_tags_may_be_created(self):
         for code in ['200', '401', '403', '404', '500']:
             with self.subTest(code=code):
