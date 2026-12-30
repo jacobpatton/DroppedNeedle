@@ -74,9 +74,15 @@ pub fn decide(
         matched: Some(matched),
         heard,
     };
-    let album = matched
-        .best()
-        .filter(|found| !target.is_track && multidisc(&found.release));
+    // A lone file without an album manifest goes through ordinary intake.
+    // A requested subset needs only its own positions, not the entire release.
+    let album = matched.best().filter(|found| {
+        !target.is_track
+            && (landing.audio.len() > 1
+                || target.expected_track_count.is_some_and(|count| count > 1)
+                || !target.album_wanted.is_empty())
+            && multidisc(&found.release)
+    });
     if let MatchState::UnsafePositions(detail) = matched.state {
         checks.push(position_hold(detail));
     } else if album.is_some_and(|found| {
@@ -102,7 +108,9 @@ pub fn decide(
                 .unwrap_or_default();
             let plan = plan_holding(matched, target, landing.audio.len(), &conflicting);
             if album.is_some()
-                && (!plan.complete || !plan.extra.is_empty() || !plan.held.is_empty())
+                && ((target.album_wanted.is_empty() && !plan.complete)
+                    || !plan.extra.is_empty()
+                    || !plan.held.is_empty())
             {
                 let check =
                     position_hold("The multi-disc album cannot be imported as one complete set");

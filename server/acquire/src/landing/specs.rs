@@ -2690,6 +2690,18 @@ mod tests {
     }
 
     #[test]
+    fn multidisc_one_file_cannot_satisfy_a_larger_request() {
+        let (mut target, mut landing, release) = multidisc_fixture();
+        landing.audio.truncate(1);
+        target.expected_track_count = Some(release.tracks.len());
+        assert_position_hold(multidisc_decision(&target, &landing, release.clone()));
+
+        target.expected_track_count = None;
+        target.album_wanted = vec![(1, 1), (2, 1)];
+        assert_position_hold(multidisc_decision(&target, &landing, release));
+    }
+
+    #[test]
     fn multidisc_unsafe_positions_hold_the_whole_album() {
         let (target, landing, release) = multidisc_fixture();
         for path in [

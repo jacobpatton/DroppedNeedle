@@ -350,9 +350,6 @@ pub async fn find(
     };
     let mut summary = choose(&local, &landing.audio, releases, &aliases, target);
     summary.owned = owned;
-    if matches!(summary.state, MatchState::UnsafePositions(_)) {
-        return summary;
-    }
     summary.album_copies = album_copies;
     summary.set_aside = set_aside;
     summary.other_album = other_album;
@@ -375,12 +372,23 @@ pub async fn find(
     } else {
         TaggedReleaseLookup::NotChecked
     };
+    // A proven wrong album or pressing belongs to the normal rejection gate.
+    if matches!(summary.state, MatchState::UnsafePositions(_))
+        && (summary.other_album.is_some()
+            || matches!(summary.sibling_check, SiblingCheck::TracklistDiffers { .. }))
+    {
+        summary.state = MatchState::Contradictory;
+    }
     if !target.is_track
         && landing.audio.len() == 1
         && !summary
             .best()
             .is_some_and(|found| multidisc(&found.release))
         && !recalled_releases.is_empty()
+        // Parent-album numbering is not the single's numbering. Never let
+        // that exception rescue an unsafe multi-track album.
+        && (!matches!(summary.state, MatchState::UnsafePositions(_))
+            || recalled_releases.iter().all(|release| release.tracks.len() == 1))
         && !matches!(summary.state, MatchState::Unavailable(_))
         && summary.sibling_check == SiblingCheck::None
     {
@@ -822,7 +830,8 @@ async fn check_pinned_sibling(
         track.release_track_mbid = None;
     }
     let hints = PositionHint::read_all(&landing.audio, target);
-    let scored = match score_positions(&stripped, &hints, &pinned, &resolved) {
+    let scored = match score_positions(&stripped, &hints, &pinned, Some(&tagged_release), &resolved)
+    {
         Ok(scored) => scored,
         Err(detail) => {
             summary.state = MatchState::UnsafePositions(detail);
@@ -1519,7 +1528,11 @@ impl PositionHint {
         }
     }
 
-    fn resolve(&self, release: &Release, multi: bool) -> Result<(u32, u32), &'static str> {
+    fn resolve<'a>(
+        &self,
+        release: &'a Release,
+        multi: bool,
+    ) -> Result<&'a ReleaseTrack, &'static str> {
         if self.track.is_none() && self.compact.is_none() {
             return Err("A file has no track number for this multi-disc release");
         }
@@ -1537,7 +1550,7 @@ impl PositionHint {
         if matches.next().is_some() {
             return Err("A file could belong to more than one disc or track on this release");
         }
-        Ok((track.disc, track.position))
+        Ok(track)
     }
 }
 
@@ -1551,10 +1564,13 @@ fn score_positions(
     local: &LocalAlbum,
     hints: &[Option<PositionHint>],
     release: &Release,
+    equivalent_source: Option<&Release>,
     aliases: &HashMap<String, String>,
 ) -> Result<ReleaseMatch, &'static str> {
-    let multi = multidisc(release);
+    let source = equivalent_source.unwrap_or(release);
+    let multi = multidisc(source);
     if !multi
+        && (equivalent_source.is_none() || !multidisc(release))
         && !hints.iter().any(|hint| {
             hint.as_ref()
                 .is_none_or(|h| h.compact.is_some() || h.disc.is_some_and(|d| d > 1))
@@ -1573,7 +1589,19 @@ fn score_positions(
             .get(file)
             .and_then(Option::as_ref)
             .ok_or("Conflicting disc or track evidence in tags, filenames or transfer paths")?;
-        let at = hint.resolve(release, multi)?;
+        let source_track = hint.resolve(source, multi)?;
+        // Equivalent pressings share a recording sequence, not necessarily
+        // a disc layout. Only translate after validating the source position.
+        let destination = if equivalent_source.is_some() {
+            release
+                .tracks
+                .iter()
+                .find(|track| track.absolute_position == source_track.absolute_position)
+                .ok_or("The pinned edition has no corresponding track")?
+        } else {
+            source_track
+        };
+        let at = (destination.disc, destination.position);
         if !seen.insert(at) {
             return Err("Two files claim the same disc and track on this release");
         }
@@ -1624,11 +1652,20 @@ pub fn choose(
             single_from_parent: None,
         };
     }
-    let hints = PositionHint::read_all(files, target);
-    let scored: Vec<_> = releases
-        .iter()
-        .map(|release| score_positions(local, &hints, release, aliases))
-        .collect();
+    // Song requests can take a recording from another edition, where its
+    // position need not match the requested edition.
+    let scored: Vec<_> = if target.is_track {
+        releases
+            .iter()
+            .map(|release| Ok(match_release(local, release, aliases)))
+            .collect()
+    } else {
+        let hints = PositionHint::read_all(files, target);
+        releases
+            .iter()
+            .map(|release| score_positions(local, &hints, release, None, aliases))
+            .collect()
+    };
     let considered = releases
         .iter()
         .zip(&scored)
