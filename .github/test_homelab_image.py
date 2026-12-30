@@ -54,11 +54,30 @@ class ImageGates(unittest.TestCase):
                           RUNNER_TEMP='.', expected=passed)
 
     def test_all_linux_regressions_must_run(self):
-        for passed, ignored in [(5, 0), (4, 1), (4, 0), (0, 0)]:
-            with self.subTest(passed=passed, ignored=ignored):
-                log = f'test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 97 filtered out'
-                self.gate('test', 'Require all five integration regressions', {'acquire.log': log},
-                          RUNNER_TEMP='.', expected=passed == 5)
+        required = [
+            'acquire_downloads::auto_retry_sweep_honors_backoff_newest_wins_and_held_gate',
+            'acquire_landing::an_import_stopped_around_its_commit_keeps_its_match',
+            'acquire_landing::a_download_into_a_folder_that_keeps_its_own_tags_keeps_them',
+            'acquire_landing::a_joined_import_recovers_joined',
+            'acquire_landing::a_preference_gives_way_to_the_edition_the_files_complete',
+            'acquire_landing::a_fetched_track_joins_the_copy_it_was_fetched_for',
+            'acquire_landing::a_flagged_album_takes_an_upgrade_only_from_a_person',
+            'acquire_landing::a_shown_edition_is_only_a_preference',
+            'acquire_landing::a_song_comes_from_any_edition_of_its_album',
+            'acquire_landing::one_plan_and_gate_give_one_outcome_through_every_door',
+        ]
+        for missing in [None, *required]:
+            with self.subTest(missing=missing):
+                tests = [name for name in required if name != missing] + ['acquire_downloads::new_case']
+                log = ''.join(f'test {name} ... ok\n' for name in tests)
+                log += f'test result: ok. {len(tests)} passed; 0 failed; 0 ignored; 0 measured; 97 filtered out'
+                self.gate('test', 'Require integration regressions', {'acquire.log': log},
+                          RUNNER_TEMP='.', expected=missing is None)
+        for ignored in [0, 1]:
+            log = ''.join(f'test {name} ... ok\n' for name in required)
+            log += f'test result: ok. {len(required)} passed; 0 failed; {ignored} ignored;'
+            self.gate('test', 'Require integration regressions', {'acquire.log': log},
+                      RUNNER_TEMP='.', expected=not ignored)
 
     def test_only_missing_tags_may_be_created(self):
         for code in ['200', '401', '403', '404', '500']:
