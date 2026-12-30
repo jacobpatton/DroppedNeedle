@@ -76,7 +76,10 @@ pub struct DownloadQueue {
 
 /// Whether the retry sweep will pick the task up again by itself.
 fn will_auto_retry(policy: &RetryPolicy, task: &TaskRow, held: bool) -> Option<f64> {
-    if held || task.origin == DispatchOrigin::Upgrade {
+    if held
+        || task.origin == DispatchOrigin::Upgrade
+        || task.outcome_code == Some(Reason::NoAlbumMatch)
+    {
         return None;
     }
     policy.next_retry_at(

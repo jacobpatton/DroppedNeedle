@@ -372,6 +372,7 @@ impl SlskdSource {
                 // Each located copy keeps the size advertised for it.
                 paths.push(crate::landing::Reported {
                     path,
+                    original_name: Some(filename.clone()),
                     size: size.and_then(|size| u64::try_from(size).ok()),
                 });
             }
@@ -757,8 +758,7 @@ impl SlskdSource {
                     .into_iter()
                     .filter(|hit| {
                         !by_name
-                            || crate::landing::matching::position_in_name(&hit.filename)
-                                .is_none_or(|position| missing.contains(&position))
+                            || crate::landing::matching::matches_missing(&hit.filename, &missing)
                     })
                     .map(|hit| EnqueueFile {
                         username: hit.username,

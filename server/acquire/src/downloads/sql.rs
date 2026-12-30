@@ -494,6 +494,7 @@ droppedneedle_kernel::sql! {
     /// ask. `RETRY_ANCHOR` picks one task by the same rule.
     pub(super) RETRYABLE = TASK_ROW + " t \
              WHERE t.status IN ('failed', 'partial') \
+               AND t.outcome_code IS NOT 'no_album_match' \
                AND t.origin != 'upgrade' AND t.cleared_at IS NULL \
                AND t.retry_count < ?1 \
                AND NOT EXISTS ( \

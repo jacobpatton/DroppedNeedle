@@ -222,7 +222,7 @@ droppedneedle_kernel::sql! {
     /// reason drop import's local-only rule holds files for.
     pub(super) ENTRY_HOLDS_LOCAL_ONLY = "SELECT EXISTS (SELECT 1 FROM acquire_held_files \
              WHERE entry_id = ?1 AND state = 'held' \
-             AND reason IN ('no_album_match', 'tags_disagree') AND root IN ('drop', 'import'))";
+             AND (reason = 'no_album_match' OR (reason = 'tags_disagree' AND root IN ('drop', 'import'))))";
     /// Entry `?1` had its look, or its holds were made by the local-only
     /// rule: it never waits for one.
     pub(super) MARK_LOOKED = "UPDATE acquire_held_entries \

@@ -100,12 +100,18 @@ fn journal_unreadable() -> Rejection {
 pub struct Reported {
     pub path: PathBuf,
     pub size: Option<u64>,
+    /// Remote name of this exact transfer. Never used for filesystem access.
+    pub original_name: Option<String>,
 }
 
 impl Reported {
     /// A path with no advertised size.
     pub fn path(path: PathBuf) -> Self {
-        Self { path, size: None }
+        Self {
+            path,
+            size: None,
+            original_name: None,
+        }
     }
 }
 
@@ -422,7 +428,17 @@ impl LandingService {
             return self.reject_unprobed(task, attempt_id, rejection).await;
         };
         target.writes_tags = writes_tags;
-        let paths: Vec<PathBuf> = reported.into_iter().map(|file| file.path).collect();
+        let mut paths = Vec::with_capacity(reported.len());
+        for file in reported {
+            if let Some(name) = file.original_name {
+                target
+                    .original_names
+                    .entry(file.path.clone())
+                    .or_default()
+                    .push(name);
+            }
+            paths.push(file.path);
+        }
         let probed =
             tokio::task::spawn_blocking(move || probe::probe_landed(&paths, &skipped)).await;
         let landing = match probed {
@@ -689,7 +705,10 @@ impl LandingService {
         if *code == Reason::FormatNotListed && self.format_set_held(task, target).await {
             return (0, 0, true);
         }
-        let found = matched.and_then(MatchSummary::best);
+        // A position hold is an album-level decision, never a set of bulk-importable pairs.
+        let found = matched
+            .filter(|_| *code != Reason::NoAlbumMatch)
+            .and_then(MatchSummary::best);
         let held: Vec<Held<'_>> = landing
             .audio
             .iter()
@@ -1323,6 +1342,7 @@ pub fn target_for(task: &TaskRow, details: &TaskDetails, plan: &TaskPlan) -> Tar
             )
         }),
         expected_sizes: HashMap::new(),
+        original_names: HashMap::new(),
         wait_for_files: false,
         album_wanted: plan
             .album_wanted
@@ -1396,6 +1416,7 @@ fn confine(landed: Landed, libraries: &[PathBuf]) -> Result<Vec<Reported>, Rejec
         kept.push(Reported {
             path: resolved,
             size: file.size,
+            original_name: file.original_name,
         });
     }
     if refused > 0 {

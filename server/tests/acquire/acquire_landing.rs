@@ -6012,10 +6012,7 @@ async fn an_import_stopped_around_its_commit_keeps_its_match() {
                 &row,
                 None,
                 Landed {
-                    files: vec![Reported {
-                        path: landed,
-                        size: None,
-                    }],
+                    files: vec![Reported::path(landed)],
                     mounts: vec![rig.downloads.clone().into()],
                 },
                 false,
@@ -6145,10 +6142,7 @@ async fn a_download_into_a_folder_that_keeps_its_own_tags_keeps_them() {
                 &row,
                 None,
                 Landed {
-                    files: vec![Reported {
-                        path: landed,
-                        size: None,
-                    }],
+                    files: vec![Reported::path(landed)],
                     mounts: vec![rig.downloads.clone().into()],
                 },
                 false,
@@ -6451,10 +6445,7 @@ async fn a_joined_import_recovers_joined() {
         let landed = rig.landed(task, &eds.new, 1, FIXTURES[1]);
         let row = rig.task(task).await;
         let landing = |paths: Vec<PathBuf>| Landed {
-            files: paths
-                .into_iter()
-                .map(|path| Reported { path, size: None })
-                .collect(),
+            files: paths.into_iter().map(Reported::path).collect(),
             mounts: vec![rig.downloads.clone().into()],
         };
         rig.acquire
@@ -9904,7 +9895,7 @@ fn a_preference_gives_way_to_the_edition_the_files_complete() {
             edition_mode: droppedneedle_acquire::edition::EditionMode::AnyOfGroup,
             ..Target::default()
         };
-        choose(&local, releases, &HashMap::new(), &target)
+        choose(&local, &[], releases, &HashMap::new(), &target)
             .found
             .map(|found| found.release.id)
     };

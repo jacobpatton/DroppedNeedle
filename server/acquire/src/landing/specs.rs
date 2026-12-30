@@ -151,6 +151,8 @@ pub struct Target {
     pub album_positions: Option<(String, Vec<crate::downloads::TrackPosition>)>,
     /// Byte sizes the client advertised, by the exact reported path.
     pub expected_sizes: HashMap<PathBuf, u64>,
+    /// Canonical landed path to the original transfer name(s), before flattening.
+    pub original_names: HashMap<PathBuf, Vec<String>>,
     /// Files may still appear: a missing file is worth another pass.
     pub wait_for_files: bool,
     /// For "get missing tracks" of an edition: the (disc, position) tracks
@@ -957,6 +959,9 @@ impl ImportSpec for ReleaseFound {
     fn check(&self, subject: &Subject<'_>) -> Verdict {
         match subject.matched.map(|matched| &matched.state) {
             None | Some(MatchState::Matched) | Some(MatchState::Contradictory) => Verdict::accept(),
+            Some(MatchState::UnsafePositions(detail)) => {
+                Verdict::hold(Reason::NoAlbumMatch, *detail)
+            }
             Some(MatchState::NoCandidate) => Verdict::hold(
                 Reason::NoRelease,
                 "MusicBrainz has no release of the requested album to check the files against",
@@ -2448,8 +2453,13 @@ mod tests {
         heard: Option<&HashMap<String, Vec<String>>>,
     ) -> (Verdict, MatchSummary) {
         let local = super::super::matching::local_album(&landing.audio, target);
-        let summary =
-            super::super::matching::choose(&local, vec![release], &HashMap::new(), target);
+        let summary = super::super::matching::choose(
+            &local,
+            &landing.audio,
+            vec![release],
+            &HashMap::new(),
+            target,
+        );
         let policy = QualityPolicy::default();
         let subject = Subject {
             target,
@@ -2462,6 +2472,270 @@ mod tests {
         (verdict, summary)
     }
 
+    fn multidisc_fixture() -> (Target, Landing, droppedneedle_library::matching::Release) {
+        let target = Target {
+            artist_name: "Artist".into(),
+            album_title: "Album".into(),
+            release_group_mbid: "rg-1".into(),
+            ..Target::default()
+        };
+        let mut release = test_release(
+            "Artist",
+            "Album",
+            None,
+            &[
+                ("a", "Intro", 1, Some(180_000), &[]),
+                ("b", "Other", 2, Some(180_000), &[]),
+                ("c", "End", 3, Some(180_000), &[]),
+                ("d", "Mullholland", 4, Some(180_000), &[]),
+                ("e", "1999", 5, Some(180_000), &[]),
+                ("f", "Title", 6, Some(180_000), &[]),
+            ],
+        );
+        release.media[0].track_count = 3;
+        let mut second = release.media[0].clone();
+        second.position = 2;
+        release.media.push(second);
+        for track in &mut release.tracks[3..] {
+            track.disc = 2;
+            track.position -= 3;
+        }
+        let audio = [
+            "CD1/01 Intro.flac",
+            "CD1/02 Other.flac",
+            "CD1/03 End.flac",
+            "2-01 Mullholland.flac",
+            "CD2/1999.flac",
+            "02-03. Title.flac",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            landed_track(
+                name,
+                "Artist",
+                Some("Artist"),
+                "Album",
+                "",
+                if i == 4 { 2 } else { 0 },
+                None,
+                Some(180.0),
+                &[],
+            )
+        })
+        .collect();
+        (
+            target,
+            Landing {
+                audio,
+                ..Landing::default()
+            },
+            release,
+        )
+    }
+
+    fn multidisc_decision(
+        target: &Target,
+        landing: &Landing,
+        release: droppedneedle_library::matching::Release,
+    ) -> super::super::decision::Decision {
+        let (_, summary) = close_album_verdict(target, landing, release, None);
+        super::super::decision::decide(
+            target,
+            landing,
+            &QualityPolicy::default(),
+            &summary,
+            None,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn multidisc_release_positions() {
+        let (target, mut landing, release) = multidisc_fixture();
+        for path in ["02-03. Title.flac", "CD2/03 - Title.flac", "203 Title.flac"] {
+            landing.audio[5].path = path.into();
+            let decision = multidisc_decision(&target, &landing, release.clone());
+            let super::super::decision::Outcome::Import(plan) = decision.outcome else {
+                panic!("{path}: {decision:?}");
+            };
+            assert!(plan.complete && plan.held.is_empty() && plan.extra.is_empty());
+            for index in 0..6 {
+                assert!(plan.import.contains(&(index, index)), "{path}: {plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn multidisc_flattened_files_keep_their_own_remote_disc() {
+        let (mut target, mut landing, mut release) = multidisc_fixture();
+        release.tracks[2].title = "Title".into();
+        landing.audio[2].path = "CD1/03 Title.flac".into();
+        landing.audio[5].path = "flat/03 Title.flac".into();
+        let flat = landing.audio[5].path.clone();
+        target
+            .original_names
+            .insert(flat.clone(), vec![r"@@peer\Album\CD2\03 Title.flac".into()]);
+        landing.audio.swap(2, 5);
+        let decision = multidisc_decision(&target, &landing, release.clone());
+        let super::super::decision::Outcome::Import(plan) = decision.outcome else {
+            panic!("{decision:?}");
+        };
+        assert!(plan.import.contains(&(2, 5)) && plan.import.contains(&(5, 2)));
+        target
+            .original_names
+            .get_mut(&flat)
+            .unwrap()
+            .push("Album/CD1/03 Title.flac".into());
+        assert_position_hold(multidisc_decision(&target, &landing, release.clone()));
+        target.original_names.clear();
+        landing.audio[2].tag.disc_number_tagged = true;
+        landing.audio[2].tag.disc_number = 2;
+        let decision = multidisc_decision(&target, &landing, release.clone());
+        assert!(matches!(
+            decision.outcome,
+            super::super::decision::Outcome::Import(_)
+        ));
+        target
+            .original_names
+            .insert(flat, vec!["Album/CD1/03 Title.flac".into()]);
+        assert_position_hold(multidisc_decision(&target, &landing, release));
+    }
+
+    #[test]
+    fn multidisc_compact_requires_a_unique_release_position() {
+        let (target, mut landing, mut release) = multidisc_fixture();
+        landing.audio[5].path = "203 Title.flac".into();
+        release.tracks[2].position = 203;
+        landing.audio[2].path = "1-203 End.flac".into();
+        assert_position_hold(multidisc_decision(&target, &landing, release.clone()));
+        landing.audio[5].tag.disc_number = 2;
+        landing.audio[5].tag.disc_number_tagged = true;
+        let decision = multidisc_decision(&target, &landing, release);
+        assert!(matches!(
+            decision.outcome,
+            super::super::decision::Outcome::Import(_)
+        ));
+    }
+
+    #[test]
+    fn multidisc_numbering_preserves_track_203_on_one_disc() {
+        let (mut target, mut landing, mut release) = multidisc_fixture();
+        target.is_track = true;
+        target.track_title = Some("Title".into());
+        release.media.truncate(1);
+        release.media[0].track_count = 250;
+        let mut track = release.tracks.pop().unwrap();
+        track.disc = 1;
+        release.tracks = (1..=250)
+            .map(|number| {
+                let mut item = track.clone();
+                item.id = format!("track-{number}");
+                item.recording_id = format!("rec-{number}");
+                item.position = number;
+                item.absolute_position = number;
+                item
+            })
+            .collect();
+        let mut file = landing.audio.pop().unwrap();
+        landing.audio.clear();
+        file.tag.title = "Title".into();
+        landing.audio.push(file);
+        for (name, index) in [("03 Title.flac", 2), ("203 Title.flac", 202)] {
+            landing.audio[0].path = name.into();
+            let decision = multidisc_decision(&target, &landing, release.clone());
+            let super::super::decision::Outcome::Import(plan) = decision.outcome else {
+                panic!("{name}: {decision:?}");
+            };
+            assert_eq!(plan.import, [(0, index)]);
+        }
+        release.tracks.truncate(3);
+        release.media[0].track_count = 3;
+        assert_position_hold(multidisc_decision(&target, &landing, release));
+    }
+
+    #[test]
+    fn multidisc_conflicting_pin_cannot_fall_back_to_another_edition() {
+        let (mut target, landing, release) = multidisc_fixture();
+        target.edition_mode = crate::edition::EditionMode::Pinned;
+        target.release_mbid = Some(release.id.clone());
+        let mut wrong = release.clone();
+        wrong.tracks[5].position = 4;
+        let mut fallback = release;
+        fallback.id = "another-edition".into();
+        let local = super::super::matching::local_album(&landing.audio, &target);
+        let matched = super::super::matching::choose(
+            &local,
+            &landing.audio,
+            vec![wrong, fallback],
+            &HashMap::new(),
+            &target,
+        );
+        assert_position_hold(super::super::decision::decide(
+            &target,
+            &landing,
+            &QualityPolicy::default(),
+            &matched,
+            None,
+            Vec::new(),
+        ));
+    }
+
+    #[test]
+    fn multidisc_titles_cannot_move_a_file_to_another_disc() {
+        let (target, mut landing, release) = multidisc_fixture();
+        landing.audio[5].tag.title = "End".into();
+        landing.audio[2].tag.title = "Title".into();
+        assert_position_hold(multidisc_decision(&target, &landing, release));
+    }
+
+    #[test]
+    fn multidisc_unsafe_positions_hold_the_whole_album() {
+        let (target, landing, release) = multidisc_fixture();
+        for path in [
+            "CD1/02-03 Title.flac",
+            "2-02 Title.flac",
+            "2-04 Title.flac",
+            "03 Title.flac",
+            "Title.flac",
+            "1999.flac",
+            "2-06 Title.flac",
+            "1-03 Title.flac",
+        ] {
+            let mut changed = landing.clone();
+            changed.audio[5].path = path.into();
+            changed.audio[5].tag.title = "Title".into();
+            assert_position_hold(multidisc_decision(&target, &changed, release.clone()));
+        }
+        let mut missing = landing.clone();
+        missing.audio.pop();
+        assert_position_hold(multidisc_decision(&target, &missing, release.clone()));
+        let mut changed = landing.clone();
+        changed.audio[5].tag.disc_number_tagged = true;
+        assert_position_hold(multidisc_decision(&target, &changed, release.clone()));
+        changed.audio[5].tag.disc_number = 2;
+        changed.audio[5].tag.track_number = 2;
+        assert_position_hold(multidisc_decision(&target, &changed, release));
+    }
+
+    fn assert_position_hold(decision: super::super::decision::Decision) {
+        assert!(
+            matches!(
+                decision.outcome,
+                super::super::decision::Outcome::Hold {
+                    code: Reason::NoAlbumMatch,
+                    ..
+                }
+            ),
+            "{decision:?}"
+        );
+        let acted = super::super::Acted::holding(decision, (6, 0, false));
+        assert!(
+            acted.local_only,
+            "must settle without source failover or blocklisting"
+        );
+        assert_eq!(acted.imported, 0);
+    }
     #[test]
     fn artist_credit_mismatch_isrc_proof_and_denominator() {
         let target = Target {

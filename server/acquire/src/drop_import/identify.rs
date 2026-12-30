@@ -313,6 +313,12 @@ pub async fn identify(library: &dyn LandingLibrary, landing: &Landing, folder: &
     if let MatchState::Unavailable(detail) = &summary.state {
         return Outcome::Unavailable(detail.clone());
     }
+    if let MatchState::UnsafePositions(detail) = summary.state {
+        return Outcome::Review {
+            reason: Reason::NoAlbumMatch,
+            detail: Some(detail.into()),
+        };
+    }
     if summary.best().is_some_and(close) {
         return chosen_edition(library, landing, summary, &target, UNTIL_FREE).await;
     }
@@ -412,7 +418,7 @@ pub async fn assigned(
         Ok(aliases) => aliases,
         Err(detail) => return Outcome::Unavailable(detail),
     };
-    let mut summary = choose(&local, releases, &aliases, &target);
+    let mut summary = choose(&local, &landing.audio, releases, &aliases, &target);
     if summary.best().is_none() {
         return review(Reason::AlbumNotFound);
     }
@@ -461,7 +467,7 @@ async fn by_fingerprint(
     let aliases = merged_recordings(library, &local, &releases, RequestPriority::BackgroundSync)
         .await
         .map_err(FingerprintFailure::MusicBrainz)?;
-    let summary = choose(&local, releases, &aliases, target);
+    let summary = choose(&local, &landing.audio, releases, &aliases, target);
     Ok(summary.best().is_some_and(close).then_some(summary))
 }
 

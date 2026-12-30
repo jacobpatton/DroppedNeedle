@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::matching::{FilePlan, MatchSummary, plan_holding};
+use super::matching::{FilePlan, MatchState, MatchSummary, multidisc, plan_holding};
 use super::probe::Landing;
 use super::specs::{
     Check, QualityPolicy, Rejection, Subject, Target, Verdict, artist_conflicts, file_specs,
@@ -74,7 +74,25 @@ pub fn decide(
         matched: Some(matched),
         heard,
     };
-    checks.extend(run(&match_specs(), &subject));
+    let album = matched
+        .best()
+        .filter(|found| !target.is_track && multidisc(&found.release));
+    if let MatchState::UnsafePositions(detail) = matched.state {
+        checks.push(position_hold(detail));
+    } else if album.is_some_and(|found| {
+        found.scored.missing.iter().any(|&index| {
+            let track = &found.release.tracks[index];
+            !matched.owns(track)
+                && (target.album_wanted.is_empty()
+                    || target.album_wanted.contains(&(track.disc, track.position)))
+        })
+    }) {
+        checks.push(position_hold(
+            "The album is missing one or more required disc and track positions",
+        ));
+    } else {
+        checks.extend(run(&match_specs(), &subject));
+    }
     let outcome = match worst(&checks).map(outcome_of) {
         Some(outcome) => outcome,
         None => {
@@ -82,12 +100,18 @@ pub fn decide(
                 .best()
                 .map(|found| artist_conflicts(target, landing, found))
                 .unwrap_or_default();
-            Outcome::Import(plan_holding(
-                matched,
-                target,
-                landing.audio.len(),
-                &conflicting,
-            ))
+            let plan = plan_holding(matched, target, landing.audio.len(), &conflicting);
+            if album.is_some()
+                && (!plan.complete || !plan.extra.is_empty() || !plan.held.is_empty())
+            {
+                let check =
+                    position_hold("The multi-disc album cannot be imported as one complete set");
+                let outcome = outcome_of(&check.verdict);
+                checks.push(check);
+                outcome
+            } else {
+                Outcome::Import(plan)
+            }
         }
     };
     Decision {
@@ -95,6 +119,16 @@ pub fn decide(
         outcome,
         release_mbid: matched.best().map(|found| found.release.id.clone()),
         distance: matched.best().map(|found| found.scored.library_distance()),
+    }
+}
+
+fn position_hold(detail: &str) -> Check {
+    Check {
+        spec: "release_positions",
+        verdict: Verdict::Hold {
+            code: crate::reason::Reason::NoAlbumMatch,
+            detail: detail.into(),
+        },
     }
 }
 

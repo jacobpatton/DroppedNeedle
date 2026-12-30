@@ -50,6 +50,8 @@ pub enum MatchState {
     NoCandidate,
     /// Every candidate is vetoed by the files' own MusicBrainz ids.
     Contradictory,
+    /// No candidate can place the files at their stated disc and track.
+    UnsafePositions(&'static str),
     /// MusicBrainz could not answer; try again later.
     Unavailable(String),
 }
@@ -220,7 +222,7 @@ pub fn local_album(files: &[LandedFile], target: &Target) -> LocalAlbum {
                 } else {
                     number.unwrap_or(0)
                 },
-                disc_number: if tag.disc_number > 0 {
+                disc_number: if tag.disc_number_tagged || tag.disc_number > 1 {
                     tag.disc_number
                 } else {
                     name_disc.or_else(|| disc_folder(file)).unwrap_or(1)
@@ -346,8 +348,11 @@ pub async fn find(
     } else {
         Vec::new()
     };
-    let mut summary = choose(&local, releases, &aliases, target);
+    let mut summary = choose(&local, &landing.audio, releases, &aliases, target);
     summary.owned = owned;
+    if matches!(summary.state, MatchState::UnsafePositions(_)) {
+        return summary;
+    }
     summary.album_copies = album_copies;
     summary.set_aside = set_aside;
     summary.other_album = other_album;
@@ -372,6 +377,9 @@ pub async fn find(
     };
     if !target.is_track
         && landing.audio.len() == 1
+        && !summary
+            .best()
+            .is_some_and(|found| multidisc(&found.release))
         && !recalled_releases.is_empty()
         && !matches!(summary.state, MatchState::Unavailable(_))
         && summary.sibling_check == SiblingCheck::None
@@ -813,7 +821,15 @@ async fn check_pinned_sibling(
         track.release_mbid = None;
         track.release_track_mbid = None;
     }
-    let scored = match_release(&stripped, &pinned, &resolved);
+    let hints = PositionHint::read_all(&landing.audio, target);
+    let scored = match score_positions(&stripped, &hints, &pinned, &resolved) {
+        Ok(scored) => scored,
+        Err(detail) => {
+            summary.state = MatchState::UnsafePositions(detail);
+            summary.found = None;
+            return TaggedReleaseLookup::checked(Some(tagged_release));
+        }
+    };
     let fits = scored.conflicts.is_empty()
         && scored.missing.is_empty()
         && scored.unmatched.is_empty()
@@ -1452,6 +1468,133 @@ fn pick_hits(
         .collect()
 }
 
+#[derive(Default)]
+struct PositionHint {
+    disc: Option<u32>,
+    track: Option<u32>,
+    compact: Option<u32>,
+}
+
+impl PositionHint {
+    fn read_all(files: &[LandedFile], target: &Target) -> Vec<Option<Self>> {
+        files.iter().map(|file| Self::read(file, target)).collect()
+    }
+
+    fn read(file: &LandedFile, target: &Target) -> Option<Self> {
+        let tag = &file.tag;
+        let mut hint = Self {
+            disc: (tag.disc_number_tagged || tag.disc_number > 1).then_some(tag.disc_number),
+            track: (tag.track_number > 0).then_some(tag.track_number),
+            compact: None,
+        };
+        hint.add_name(file.path.to_str()?)?;
+        if let Some(names) = target.original_names.get(&file.path) {
+            // Multiple transfers resolving to one local path are not independent files.
+            let [name] = names.as_slice() else {
+                return None;
+            };
+            hint.add_name(name)?;
+        }
+        Some(hint)
+    }
+
+    fn add_name(&mut self, name: &str) -> Option<()> {
+        fn merge(slot: &mut Option<u32>, value: Option<u32>) -> Option<()> {
+            if let Some(number) = value
+                && *slot.get_or_insert(number) != number
+            {
+                return None;
+            }
+            Some(())
+        }
+        let mut parts = name.rsplit(['/', '\\']);
+        let stem = std::path::Path::new(parts.next()?).file_stem()?.to_str()?;
+        let (disc, track, _) = number_and_title(stem);
+        merge(&mut self.disc, disc)?;
+        merge(&mut self.disc, parts.next().and_then(disc_in_folder))?;
+        if disc.is_none() && track.is_some_and(|n| n >= 100) {
+            merge(&mut self.compact, track)
+        } else {
+            merge(&mut self.track, track)
+        }
+    }
+
+    fn resolve(&self, release: &Release, multi: bool) -> Result<(u32, u32), &'static str> {
+        if self.track.is_none() && self.compact.is_none() {
+            return Err("A file has no track number for this multi-disc release");
+        }
+        let mut matches = release.tracks.iter().filter(|track| {
+            self.disc.is_none_or(|disc| disc == track.disc)
+                && self.track.is_none_or(|n| n == track.position)
+                && self.compact.is_none_or(|n| {
+                    n == track.position
+                        || (multi && (n / 100, n % 100) == (track.disc, track.position))
+                })
+        });
+        let track = matches
+            .next()
+            .ok_or("A file names a disc or track outside this release")?;
+        if matches.next().is_some() {
+            return Err("A file could belong to more than one disc or track on this release");
+        }
+        Ok((track.disc, track.position))
+    }
+}
+
+pub(crate) fn multidisc(release: &Release) -> bool {
+    release.tracks.iter().any(|track| track.disc > 1)
+}
+
+/// Normalize against this edition only. The scorer must independently agree
+/// with every position; never move a file to improve its distance.
+fn score_positions(
+    local: &LocalAlbum,
+    hints: &[Option<PositionHint>],
+    release: &Release,
+    aliases: &HashMap<String, String>,
+) -> Result<ReleaseMatch, &'static str> {
+    let multi = multidisc(release);
+    if !multi
+        && !hints.iter().any(|hint| {
+            hint.as_ref()
+                .is_none_or(|h| h.compact.is_some() || h.disc.is_some_and(|d| d > 1))
+        })
+    {
+        return Ok(match_release(local, release, aliases));
+    }
+    let mut normalized = std::borrow::Cow::Borrowed(local);
+    let mut seen = HashSet::new();
+    for (index, track) in local.tracks.iter().enumerate() {
+        let file = track
+            .id
+            .parse::<usize>()
+            .map_err(|_| "Missing file position evidence")?;
+        let hint = hints
+            .get(file)
+            .and_then(Option::as_ref)
+            .ok_or("Conflicting disc or track evidence in tags, filenames or transfer paths")?;
+        let at = hint.resolve(release, multi)?;
+        if !seen.insert(at) {
+            return Err("Two files claim the same disc and track on this release");
+        }
+        if (track.disc_number, track.track_number) != at {
+            let track = &mut normalized.to_mut().tracks[index];
+            (track.disc_number, track.track_number) = at;
+        }
+    }
+    let scored = match_release(&normalized, release, aliases);
+    if scored.pairs.len() != local.tracks.len()
+        || scored.pairs.iter().any(|pair| {
+            let file = &normalized.tracks[pair.local];
+            let track = &release.tracks[pair.track];
+            (file.disc_number, file.track_number) != (track.disc, track.position)
+        })
+    {
+        return Err("Matched recordings disagree with the files' disc and track positions");
+    }
+    Ok(scored)
+}
+
 /// Score every candidate and pick the edition: the closest conflict-free
 /// release by library distance, and among editions within
 /// [`EDITION_COHORT`] of it the pinned one, then the one the tags name,
@@ -1462,6 +1605,7 @@ fn pick_hits(
 /// into.
 pub fn choose(
     local: &LocalAlbum,
+    files: &[LandedFile],
     releases: Vec<Release>,
     aliases: &HashMap<String, String>,
     target: &Target,
@@ -1480,25 +1624,46 @@ pub fn choose(
             single_from_parent: None,
         };
     }
-    let scored: Vec<ReleaseMatch> = releases
+    let hints = PositionHint::read_all(files, target);
+    let scored: Vec<_> = releases
         .iter()
-        .map(|release| match_release(local, release, aliases))
+        .map(|release| score_positions(local, &hints, release, aliases))
         .collect();
     let considered = releases
         .iter()
         .zip(&scored)
-        .map(|(release, scored)| (release.id.clone(), scored.library_distance()))
+        .filter_map(|(release, scored)| {
+            Some((release.id.clone(), scored.as_ref().ok()?.library_distance()))
+        })
         .collect();
+    let tagged = local.tagged_release();
+    let selected_error = releases.iter().zip(&scored).find_map(|(release, result)| {
+        let selected = target.edition_mode == EditionMode::Pinned
+            && target
+                .release_mbid
+                .as_deref()
+                .is_some_and(|id| release.answers_to(id))
+            || tagged.as_deref().is_some_and(|id| release.answers_to(id));
+        result.as_ref().err().copied().filter(|_| selected)
+    });
     let eligible: Vec<usize> = (0..releases.len())
-        .filter(|index| scored[*index].conflicts.is_empty())
+        .filter(|index| {
+            selected_error.is_none()
+                && scored[*index]
+                    .as_ref()
+                    .is_ok_and(|score| score.conflicts.is_empty())
+        })
         .collect();
+    let score = |index: usize| scored[index].as_ref().expect("eligible release");
     let Some(best) = eligible
         .iter()
-        .map(|index| scored[*index].library_distance())
+        .map(|index| score(*index).library_distance())
         .min_by(f64::total_cmp)
     else {
         return MatchSummary {
-            state: MatchState::Contradictory,
+            state: selected_error
+                .or_else(|| scored.iter().find_map(|s| s.as_ref().err().copied()))
+                .map_or(MatchState::Contradictory, MatchState::UnsafePositions),
             found: None,
             considered,
             owned: OwnedTracks::default(),
@@ -1510,7 +1675,6 @@ pub fn choose(
             single_from_parent: None,
         };
     };
-    let tagged = local.tagged_release();
     let rank = |index: usize| {
         let release = &releases[index];
         let pinned = target
@@ -1521,7 +1685,7 @@ pub fn choose(
         if target.edition_mode == EditionMode::AnyOfGroup {
             // The tags' release first, then an edition the files make up
             // whole, then the preferred one.
-            let complete = scored[index].missing.is_empty();
+            let complete = score(index).missing.is_empty();
             (!named, !complete, !pinned)
         } else {
             (!pinned, !named, false)
@@ -1530,14 +1694,14 @@ pub fn choose(
     let Some(chosen) = eligible
         .iter()
         .copied()
-        .filter(|index| scored[*index].library_distance() <= best + EDITION_COHORT)
+        .filter(|index| score(*index).library_distance() <= best + EDITION_COHORT)
         .min_by(|a, b| {
             rank(*a)
                 .cmp(&rank(*b))
                 .then_with(|| {
-                    scored[*a]
+                    score(*a)
                         .album_distance()
-                        .total_cmp(&scored[*b].album_distance())
+                        .total_cmp(&score(*b).album_distance())
                 })
                 .then_with(|| releases[*a].id.cmp(&releases[*b].id))
         })
@@ -1561,7 +1725,7 @@ pub fn choose(
         state: MatchState::Matched,
         found: Some(FoundRelease {
             release: releases.swap_remove(chosen),
-            scored: scored.swap_remove(chosen),
+            scored: scored.swap_remove(chosen).expect("eligible release"),
         }),
         considered,
         owned: OwnedTracks::default(),
@@ -1668,36 +1832,45 @@ pub(super) fn file_name_parts(file: &LandedFile) -> (Option<u32>, Option<u32>, S
     let stem = file
         .path
         .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
+        .and_then(|s| s.to_str())
         .unwrap_or_default();
-    number_and_title(&stem)
+    let (disc, track, title) = number_and_title(stem);
+    (disc, track, title.to_owned())
 }
 
-/// The leading number of a file name as `(disc, track)` plus the title
-/// after it. Three digits are disc then track, as older naming wrote
-/// them ("101 Title" is disc 1, track 1); a leading zero disc means none.
-fn number_and_title(stem: &str) -> (Option<u32>, Option<u32>, String) {
-    let trimmed = stem.trim_start();
-    let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() || digits.len() > 3 {
-        return (None, None, stem.trim().to_owned());
+fn number_and_title(stem: &str) -> (Option<u32>, Option<u32>, &str) {
+    fn separator(ch: char) -> bool {
+        matches!(ch, '.' | '-' | '_' | ')')
     }
-    let rest = trimmed[digits.len()..]
-        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '-' | '_' | ')'))
-        .trim()
-        .to_owned();
-    if digits.len() == 3 {
-        let disc = digits[..1].parse().ok().filter(|disc| *disc > 0);
-        let track = digits[1..].parse().ok().filter(|track| *track > 0);
-        // "100" names no track 0: read it as one plain number.
-        if track.is_some() {
-            return (disc, track, rest);
+    let trimmed = stem.trim();
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=3).contains(&digits) {
+        return (None, None, trimmed);
+    }
+    let (head, tail) = trimmed.split_at(digits);
+    let number = head.parse::<u32>().ok().filter(|&n| n > 0);
+    let strip = |ch: char| ch.is_whitespace() || separator(ch);
+    // Require adjacent numbers: in "01 - 99 Luftballons", 99 starts the title.
+    if digits <= 2
+        && number.is_some()
+        && let Some(after) = tail.strip_prefix(separator)
+    {
+        let count = after.bytes().take_while(u8::is_ascii_digit).count();
+        if (1..=3).contains(&count)
+            && after[count..].chars().next().is_none_or(strip)
+            && let Ok(track @ 1..) = after[..count].parse::<u32>()
+        {
+            return (
+                number,
+                Some(track),
+                after[count..].trim_start_matches(strip),
+            );
         }
     }
-    (None, digits.parse().ok(), rest)
+    // A compact prefix like 203 needs a release to distinguish 2/03 from track 203.
+    (None, number, tail.trim_start_matches(strip))
 }
 
-/// A disc number from the containing folder ("CD2", "Disc 3").
 fn disc_folder(file: &LandedFile) -> Option<u32> {
     disc_in_folder(&file.path.parent()?.file_name()?.to_string_lossy())
 }
@@ -1719,24 +1892,22 @@ fn disc_in_folder(folder: &str) -> Option<u32> {
     None
 }
 
-/// The `(disc, track)` a client file name gives, from its leading number
-/// and a disc folder: `Album\CD2\03 - Title.flac` is `(2, 3)`. `None`
-/// when the name carries no track number.
-pub fn position_in_name(filename: &str) -> Option<(u32, u32)> {
-    let normalized = filename.replace('\\', "/");
-    let path = std::path::Path::new(&normalized);
-    let (name_disc, track, _) = number_and_title(&path.file_stem()?.to_string_lossy());
-    let disc = name_disc
-        .or_else(|| {
-            path.parent()
-                .and_then(std::path::Path::file_name)
-                .and_then(|name| disc_in_folder(&name.to_string_lossy()))
-        })
-        .unwrap_or(1);
-    Some((disc, track?))
+/// A bare track number can narrow a refill without assuming it belongs to disc 1.
+/// Keep unresolved names for the full check once the release and tags are known.
+pub(crate) fn matches_missing(filename: &str, missing: &[(u32, u32)]) -> bool {
+    let mut hint = PositionHint::default();
+    if hint.add_name(filename).is_none() {
+        return true;
+    }
+    missing.iter().any(|&(disc, track)| {
+        hint.disc.is_none_or(|d| d == disc)
+            && hint.track.is_none_or(|n| n == track)
+            && hint
+                .compact
+                .is_none_or(|n| n == track || (n / 100, n % 100) == (disc, track))
+    })
 }
 
-/// The most common non-empty value.
 fn most_common<'a>(values: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut counts: Vec<(&str, usize)> = Vec::new();
     for value in values.filter(|value| !value.is_empty()) {
@@ -1757,17 +1928,38 @@ pub(crate) fn is_various(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::position_in_name;
+    use super::{matches_missing, number_and_title};
 
     #[test]
-    fn positions_come_from_names_and_disc_folders() {
+    fn multidisc_refill_selects_only_possible_missing_positions() {
+        let missing = [(2, 3)];
+        for name in [
+            r"@@peer\Album\CD2\03 - Title.flac",
+            "Album/02-03. Title.flac",
+            "2_03 Title.flac",
+            "03 Title.flac",
+            "203 Title.flac",
+            "1999.flac",
+        ] {
+            assert!(matches_missing(name, &missing), "{name}");
+        }
+        for name in [
+            "1-03 Title.flac",
+            "CD1/03 Title.flac",
+            "02 Title.flac",
+            "103 Title.flac",
+        ] {
+            assert!(!matches_missing(name, &missing), "{name}");
+        }
+        assert!(matches_missing("203 Title.flac", &[(1, 203)]));
+        assert_eq!(number_and_title("1999"), (None, None, "1999"));
         assert_eq!(
-            position_in_name(r"@@peer\Album\CD2\03 - Title.flac"),
-            Some((2, 3))
+            number_and_title("01 - 99 Luftballons"),
+            (None, Some(1), "99 Luftballons")
         );
-        assert_eq!(position_in_name("Album/07. Song.mp3"), Some((1, 7)));
-        assert_eq!(position_in_name("Album/cover.jpg"), None);
-        assert_eq!(position_in_name("Album/101 Title.flac"), Some((1, 1)));
-        assert_eq!(position_in_name("Album/214 - Title.flac"), Some((2, 14)));
+        assert_eq!(
+            number_and_title("02-03. Title"),
+            (Some(2), Some(3), "Title")
+        );
     }
 }

@@ -2019,6 +2019,11 @@ pub(crate) fn album_pairing(
         ..Target::default()
     };
     let file_plan = plan(summary, &target, files);
+    if crate::landing::matching::multidisc(release)
+        && (!file_plan.complete || !file_plan.extra.is_empty() || !file_plan.held.is_empty())
+    {
+        return None;
+    }
     let owned_track = |file: usize| {
         found
             .scored

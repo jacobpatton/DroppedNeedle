@@ -398,7 +398,21 @@ fn auto_retry_sweep_honors_backoff_newest_wins_and_held_gate() {
     store
         .transition_task("up", TaskStatus::Failed, now - 5000.0, None)
         .unwrap();
-
+    // A position conflict is terminal, even after the held file has been cleared.
+    let mut conflict = new_task("disc-conflict");
+    conflict.release_group_mbid = "rg-multidisc".to_string();
+    store.insert_task(&conflict, now - 6000.0).unwrap();
+    store
+        .transition_task(
+            "disc-conflict",
+            TaskStatus::Failed,
+            now - 5000.0,
+            Some(TaskOutcome::new(
+                Reason::NoAlbumMatch,
+                "Conflicting disc positions",
+            )),
+        )
+        .unwrap();
     let retryable = store.list_retryable(6).unwrap();
     let ids: Vec<&str> = retryable.iter().map(|task| task.id.as_str()).collect();
     assert_eq!(ids, vec!["orig-r1"]);
